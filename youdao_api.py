@@ -3,6 +3,10 @@ import sys
 import json
 import argparse
 import requests
+try:
+    import brotli
+except ImportError:
+    brotli = None
 
 COOKIES = os.getenv("YOUDAO_COOKIE")
 BASE_URL = "https://note.youdao.com"
@@ -34,6 +38,10 @@ def build_headers(extra_cookie=None):
         "Origin": "https://note.youdao.com",
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip, deflate",
+        "sec-ch-ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"'
     }
 
 def get_cstk():
@@ -92,25 +100,226 @@ def search_notes(keyword):
     response.raise_for_status()
     return response.json()
 
-def read_note(file_id):
-    cstk = get_cstk()
-    url = f"{BASE_URL}/yws/api/personal/sync?method=download&keyfrom=web&cstk={cstk}"
-    headers = build_headers()
-    data = {"fileId": file_id, "version": -1, "convert": "true", "keyfrom": "web"}
-    response = requests.post(url, headers=headers, data=data)
+def _normalize_image_url(url):
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip().strip("`").strip("\"").strip("'").strip("“").strip("”").strip(",")
+    if not cleaned:
+        return None
+    if cleaned.startswith("/yws/res/"):
+        return BASE_URL + cleaned
+    if cleaned.startswith("http://") or cleaned.startswith("https://"):
+        return cleaned
+    if "/yws/res/" in cleaned:
+        idx = cleaned.find("/yws/res/")
+        return BASE_URL + cleaned[idx:]
+    return None
+
+def _find_resource_url(node):
+    if isinstance(node, dict):
+        for key in ("url", "src", "source", "resource", "11", "12"):
+            maybe = _normalize_image_url(node.get(key))
+            if maybe:
+                return maybe
+        for value in node.values():
+            maybe = _find_resource_url(value)
+            if maybe:
+                return maybe
+    elif isinstance(node, list):
+        for item in node:
+            maybe = _find_resource_url(item)
+            if maybe:
+                return maybe
+    elif isinstance(node, str):
+        return _normalize_image_url(node)
+    return None
+
+def _find_numeric_value(node, key_name):
+    if isinstance(node, dict):
+        value = node.get(key_name)
+        if isinstance(value, (int, float)):
+            return int(value)
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+        for sub in node.values():
+            found = _find_numeric_value(sub, key_name)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_numeric_value(item, key_name)
+            if found is not None:
+                return found
+    return None
+
+def _walk_compress_events(node, events):
+    if isinstance(node, dict):
+        text = node.get("8")
+        if isinstance(text, str) and text.strip():
+            events.append({"type": "text", "text": text.strip()})
+        img_url = _find_resource_url(node)
+        if img_url:
+            width = _find_numeric_value(node, "width")
+            height = _find_numeric_value(node, "height")
+            events.append({
+                "type": "image",
+                "url": img_url,
+                "width": width,
+                "height": height
+            })
+        for value in node.values():
+            _walk_compress_events(value, events)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_compress_events(item, events)
+
+def _find_context_text(events, start, step):
+    idx = start
+    while 0 <= idx < len(events):
+        current = events[idx]
+        if current.get("type") == "text":
+            txt = current.get("text", "").strip()
+            if txt:
+                return txt
+        idx += step
+    return ""
+
+def _extract_compress_note_payload(parsed):
+    if not isinstance(parsed, dict):
+        return None
+    if not parsed.get("__compress__"):
+        return None
+    blocks = parsed.get("5")
+    if not isinstance(blocks, list):
+        return None
+    events = []
+    for block in blocks:
+        _walk_compress_events(block, events)
+    text_tokens = []
+    images = []
+    for idx, event in enumerate(events):
+        if event.get("type") == "text":
+            text_tokens.append(event.get("text", ""))
+        elif event.get("type") == "image":
+            images.append({
+                "url": event.get("url", ""),
+                "width": event.get("width"),
+                "height": event.get("height"),
+                "context_before": _find_context_text(events, idx - 1, -1),
+                "context_after": _find_context_text(events, idx + 1, 1)
+            })
+    return {
+        "__skill_parsed__": "compressed_note_v2",
+        "text": "\n".join([t for t in text_tokens if t]),
+        "images": images
+    }
+
+def process_response_content(response):
+    content_encoding = response.headers.get("Content-Encoding", "")
+    raw = response.content
     
-    if response.status_code == 400:
-        url_get = f"{BASE_URL}/yws/api/personal/sync?method=download&keyfrom=web&id={file_id}&cstk={cstk}"
-        response = requests.get(url_get, headers=headers)
-        
-    response.raise_for_status()
-    content_type = response.headers.get("Content-Type", "")
-    if "json" in content_type or "text" in content_type:
+    if not raw:
+        return ""
+    
+    was_brotli = (content_encoding == "br" and brotli)
+    
+    if was_brotli:
         try:
-            return json.dumps(response.json(), ensure_ascii=False, indent=2)
+            decompressed = brotli.decompress(raw)
+            if len(decompressed) > 10:
+                raw = decompressed
         except Exception:
             pass
-    return response.text
+    
+    try:
+        text = raw.decode('utf-8', errors='ignore')
+        text = text.strip()
+        
+        if text.startswith("{") or text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                payload = _extract_compress_note_payload(parsed)
+                if payload is not None:
+                    return json.dumps(payload, ensure_ascii=False)
+                return json.dumps(parsed, ensure_ascii=False, indent=2)
+            except json.JSONDecodeError:
+                if was_brotli and text.startswith("{"):
+                    return text
+                pass
+        return text
+    except Exception:
+        return response.text
+
+def read_note(file_id):
+    cstk = get_cstk()
+    url = (
+        f"{BASE_URL}/yws/api/personal/sync?method=download&_system=windows&_systemVersion=&"
+        f"_screenWidth=1920&_screenHeight=1080&_appName=ynote&_appuser=0123456789abcdeffedcba9876543210&"
+        f"_vendor=official-website&_launch=16&_firstTime=&_deviceId=0123456789abcdef&_platform=web&"
+        f"_cityCode=110000&_cityName=&sev=j1&keyfrom=web&cstk={cstk}"
+    )
+    headers = build_headers()
+    
+    # First attempt: standard download with editorType: 1
+    data = {
+        "fileId": file_id,
+        "version": -1,
+        "convert": "true",
+        "editorType": 1,
+        "cstk": cstk
+    }
+    response = requests.post(url, headers=headers, data=data)
+    
+    if response.status_code == 200:
+        content = process_response_content(response)
+        if content and "当前客户端版本过低" not in content and "当前笔记内容暂时无法查看" not in content:
+            return content
+            
+    # Second attempt: try without editorType (for new version notes)
+    data_no_editor = {
+        "fileId": file_id,
+        "version": -1,
+        "convert": "true",
+        "cstk": cstk
+    }
+    response2 = requests.post(url, headers=headers, data=data_no_editor)
+    if response2.status_code == 200:
+        content = process_response_content(response2)
+        if content and "当前客户端版本过低" not in content and "当前笔记内容暂时无法查看" not in content:
+            return content
+            
+    # Third attempt: try fallback endpoint for new doc formats
+    url_new_format = f"{BASE_URL}/yws/api/personal/file/{file_id}?method=download&all=true&f=true&len=30&sort=1&isReverse=false&keyfrom=web&cstk={cstk}"
+    response3 = requests.get(url_new_format, headers=headers)
+    if response3.status_code == 200:
+        content = process_response_content(response3)
+        if content and "当前客户端版本过低" not in content and "当前笔记内容暂时无法查看" not in content:
+            return content
+            
+    # Fourth attempt: try basic sync download
+    url_get2 = f"{BASE_URL}/yws/api/personal/sync?method=download&keyfrom=web&id={file_id}&cstk={cstk}"
+    response4 = requests.get(url_get2, headers=headers)
+    if response4.status_code == 200:
+        content = process_response_content(response4)
+        if content:
+            return content
+        
+    # All attempts exhausted - return error info with details
+    print(f"Warning: Failed to read note {file_id} after all 4 attempts", file=sys.stderr)
+    print(f"Attempt 1 status: {response.status_code}, content length: {len(response.content)}", file=sys.stderr)
+    print(f"Attempt 2 status: {response2.status_code}, content length: {len(response2.content)}", file=sys.stderr)
+    print(f"Attempt 3 status: {response3.status_code}, content length: {len(response3.content)}", file=sys.stderr)
+    print(f"Attempt 4 status: {response4.status_code}, content length: {len(response4.content)}", file=sys.stderr)
+    
+    # Try to return any non-empty content even if it contains the version warning
+    for r in [response, response2, response3, response4]:
+        if r.status_code == 200:
+            c = process_response_content(r)
+            if c:
+                return c
+                
+    response.raise_for_status()
+    return ""
 
 def create_note(title, content, parent_dir=None):
     cstk = get_cstk()
@@ -145,6 +354,19 @@ def read_all_in_dir(dir_id):
         if not f.get("is_dir"):
             try:
                 content = read_note(f["id"])
+                try:
+                    parsed_content = json.loads(content) if isinstance(content, str) else None
+                except Exception:
+                    parsed_content = None
+                if isinstance(parsed_content, dict) and parsed_content.get("__skill_parsed__") == "compressed_note_v2":
+                    month = f["name"]
+                    if "." in month:
+                        month = month.rsplit(".", 1)[0]
+                    content = {
+                        "month": month,
+                        "images": parsed_content.get("images", []),
+                        "text": parsed_content.get("text", "")
+                    }
                 results.append({
                     "title": f["name"],
                     "id": f["id"],
@@ -193,7 +415,10 @@ def main():
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "read":
             result = read_note(args.file_id)
-            print(result)
+            if isinstance(result, (dict, list)):
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(result)
         elif args.command == "read_all":
             result = read_all_in_dir(args.dir_id)
             print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -1,73 +1,39 @@
-# Youdao Note Skill for ClawHub
+# Youdao Note Skill
 
-为 OpenClaw / ClawHub 开发的有道云笔记 Skill，支持读写笔记和网页剪藏。
+这个 Skill 用于在 Claw / OpenClaw 中操作有道云笔记，主要能力包括：
+- 读取笔记内容（含新版压缩笔记）
+- 搜索与遍历目录笔记
+- 创建笔记与网页剪藏
 
-## 认证方式
+## 使用前提
 
-使用**浏览器 Cookie** 认证，不需要申请官方 Consumer Key，不依赖 OpenAPI。
+### 1) 配置环境变量 `YOUDAO_COOKIE`
+直接在系统环境变量中新增：
+- 变量名：`YOUDAO_COOKIE`
+- 变量值：浏览器里复制的**完整 Cookie 字符串**
 
-### 获取 Cookie
-1. 在浏览器打开 [有道云笔记网页版](https://note.youdao.com/)，登录你的账号。
-2. 按 `F12` 打开开发者工具，切换到 **Network** 面板。
-3. 刷新页面，点击任意一个 XHR 请求（如 `check-alive`）。
-4. 在右侧 **Request Headers** 中找到 `Cookie`，复制其完整值。
+这段完整 Cookie 必须包含：`YNOTE_CSTK`、`YNOTE_LOGIN`、`YNOTE_SESS`。
 
-### 设置环境变量
+获取方式（简版）：
+1. 登录 [有道云笔记网页版](https://note.youdao.com/)
+2. F12 → Network → 任意请求
+3. 复制 Request Headers 中的整段 `Cookie`
 
-**Windows (PowerShell)**：
-```powershell
-[System.Environment]::SetEnvironmentVariable(
-    "YOUDAO_COOKIE",
-    "__yadk_uid=SoONRlvdGghilaHK3uiMYr7KKL7Rx781; OUTFOX_SEARCH_USER_ID_NCOO=486792887.54891056; ...",
-    "User"
-)
-```
+设置完成后重启终端/IDE，使环境变量生效。
 
-**macOS / Linux**：
+### 2) 安装依赖
+Skill 运行环境需要安装以下依赖：
+- `requests`
+- `brotli`（必须，用于解码 `Content-Encoding: br`）
+
+安装命令：
 ```bash
-export YOUDAO_COOKIE="__yadk_uid=SoONRlvdGghilaHK3uiMYr7KKL7Rx781; OUTFOX_SEARCH_USER_ID_NCOO=486792887.54891056; ..."
+pip install -r requirements.txt
 ```
 
-> ⚠️ 添加到**用户变量**即可，不需要管理员权限。添加完成后**重启终端或 IDE** 让变量生效。
-
-### 安装依赖
-```bash
-pip install requests
-```
-
-## 使用命令
-
-```bash
-# 搜索笔记（推荐，可用于查找文件ID和目录ID）
-py youdao_api.py search "关键词"
-
-# 列出指定目录文件
-py youdao_api.py list --dir "WEBe72b0f1a..."
-
-# 读取单篇笔记
-py youdao_api.py read "笔记FileID"
-
-# 批量读取目录下的所有笔记
-py youdao_api.py read_all "目录ID"
-
-# 在指定目录创建笔记
-py youdao_api.py create "标题" "内容" --dir "目录ID"
-
-# 网页剪藏
-py youdao_api.py clip "https://example.com/article"
-```
-
-## 发布到 ClawHub
-```bash
-npx clawhub@latest publish
-```
-
-用户安装：
-```bash
-npx clawhub@latest install youdaonote
-```
-
-## 安全说明
-- Cookie 仅通过环境变量注入脚本，绝不硬编码。
-- 脚本不记录、不打印任何凭证信息。
-- 仅使用标准 `requests` 库，无额外危险依赖。
+## 说明
+- 如果能列目录但读不到正文，优先检查 `YOUDAO_COOKIE` 是否过期，重新复制最新完整 Cookie。
+- 与 Agent / Claw 对话时，建议直接提供目标文件夹的网页链接（或明确目录信息），这样它可以更快定位并读取 `dir id` 。
+示例：
+给 Agent / Claw 发送 https://note.youdao.com/web/#/file/WEB807032d64xxxxxxa0xxxxxx87fxxxxxx/note/WEB807032d64xxxxxx45xxxxxxcd4xxxxxx/
+建议先让他识别url后列出目录，做一个校对，再开始总结这个目录下的所有笔记。
