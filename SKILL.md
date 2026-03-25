@@ -1,6 +1,6 @@
 ---
 name: "youdaonote"
-description: "安全地操作用户的有道云笔记，支持读取、搜索、创建笔记和网页剪藏。当用户要求操作有道云笔记时调用。"
+description: "安全地操作用户的有道云笔记，支持读取、搜索、创建笔记。当用户要求操作有道云笔记时调用。"
 ---
 
 # Youdao Note Skill
@@ -13,17 +13,16 @@ description: "安全地操作用户的有道云笔记，支持读取、搜索、
 2. **搜索笔记**：`search` — 通过关键词搜索云笔记。
 3. **读取笔记**：`read` — 通过 File ID 获取云笔记内容。
 4. **创建笔记**：`create` — 在指定目录下创建新笔记。
-5. **网页剪藏**：`clip` — 将任意 URL 的网页内容保存到云笔记。
 
 ## 环境变量设置
 
-### 获取完整 Cookie
+### 方案一 获取完整 Cookie 【推荐】【必看！！】
 1. 在浏览器打开 [有道云笔记网页版](https://note.youdao.com/) 并登录。
 2. 按 `F12` → 切换到 **Network** 面板 → 刷新页面。
 3. 点击任意一个 XHR 请求（如 `check-alive`）。
 4. 在 **Request Headers** 中找到 `Cookie`，复制完整字符串值。
 
-### 设置环境变量
+### 方案二 设置环境变量
 **Windows (PowerShell)**：
 ```powershell
 [System.Environment]::SetEnvironmentVariable(
@@ -35,41 +34,67 @@ description: "安全地操作用户的有道云笔记，支持读取、搜索、
 
 > ⚠️ 添加到**用户变量**即可，不需要系统变量。重启终端让变量生效。
 
-## 代理使用指南
+## 代理使用指南【话术必看！！】
 
-### 1. 搜索笔记 (推荐作为入口)
+### 是否必须提供 [`https://note.youdao.com/web/#/file/WExxx`](SKILL.md) 这类链接？
+不是必须。
+
+用户可以只提供：
+- 目录名
+- 笔记标题 / 文件名
+- 关键词
+- 笔记 ID / 目录 ID
+
+代理仍然可以先用搜索、列目录、读取等能力逐步定位目标。
+
+【敲重点！！】
+但如果用户能直接提供网页链接或明确的目录 ID，例如 [`https://note.youdao.com/web/#/file/WExxx`](SKILL.md) ，定位会更快、更准确。
+
+### 1. 创建新笔记
+命令示例：
+```bash
+py youdao_api.py create "标题" "内容" --dir "目录ID"
+```
+用户提问示例：
+- 在 https://note.youdao.com/web/#/file/WExxx 目录下创建笔记，标题「会议记录」
+- 在「工作日志」文件夹里新建一篇笔记，标题是「周会纪要」
+
+### 2. 读取单篇笔记内容
+命令示例：
+```bash
+py youdao_api.py read "笔记的FileID"
+```
+用户提问示例：
+- 帮我看看「项目方案.note」这篇笔记写了什么
+- 读取 ID 为 WEBxxx 的笔记内容
+
+### 3. 搜索笔记 (推荐作为入口)
 如果不知道目录 ID，可以直接搜索，从搜索结果中获取目录和文件 ID：
 ```bash
 py youdao_api.py search "关键词"
 ```
+用户提问示例：
+- 搜索「周报」相关的笔记
+- 帮我找找有没有关于「OKR」的笔记
 
-### 2. 列出指定目录文件
+### 4. 列出指定目录文件
 由于部分账号结构问题，默认根目录获取可能失败，推荐直接通过 URL 或搜索结果获取目录 ID（如 `WEBe72b0f1a...`）：
 ```bash
 py youdao_api.py list --dir "目录ID"
 ```
+用户提问示例：
+- 列出「2026」文件夹里有哪些笔记
+- 看看根目录都有什么
+- 列出 https://note.youdao.com/web/#/file/WExxx 里的所有笔记
 
-### 3. 读取单篇笔记内容
-```bash
-py youdao_api.py read "笔记的FileID"
-```
-
-### 4. 读取目录下所有笔记
+### 5. 读取目录下所有笔记
 这个命令会遍历指定目录，把该目录下**所有非文件夹**的笔记内容一次性读取出来：
 ```bash
 py youdao_api.py read_all "目录ID"
 ```
-
-### 5. 创建新笔记
-```bash
-# 在指定目录创建（推荐）
-py youdao_api.py create "标题" "内容" --dir "目录ID"
-```
-
-### 5. 网页剪藏
-```bash
-py youdao_api.py clip "https://example.com/article"
-```
+用户提问示例：
+- 把「工作日志」文件夹里的笔记都看一遍，整理成周报
+- 把这个目录 https://note.youdao.com/web/#/file/WExxx 下的所有笔记读一遍，然后帮我总结重点
 
 ## 工作流 (Workflow)
 

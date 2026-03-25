@@ -47,6 +47,31 @@ def build_headers(extra_cookie=None):
 def get_cstk():
     return extract_cookie_by_name(COOKIES, "YNOTE_CSTK")
 
+def build_web_context_params(cstk=None):
+    if cstk is None:
+        cstk = get_cstk()
+    return {
+        "_system": "windows",
+        "_systemVersion": "",
+        "_screenWidth": 1920,
+        "_screenHeight": 1080,
+        "_appName": "ynote",
+        "_appuser": "0123456789abcdeffedcba9876543210",
+        "_vendor": "official-website",
+        "_launch": 16,
+        "_firstTime": "",
+        "_deviceId": "0123456789abcdef",
+        "_platform": "web",
+        "_cityCode": 110000,
+        "_cityName": "",
+        "_product": "YNote-Web",
+        "_version": "",
+        "sev": "j1",
+        "sec": "v1",
+        "keyfrom": "web",
+        "cstk": cstk,
+    }
+
 def get_root_dir():
     # Attempt to get the root directory, but it might fail with 400 for some account types
     cstk = get_cstk()
@@ -94,9 +119,31 @@ def list_files(dir_id=None):
 def search_notes(keyword):
     cstk = get_cstk()
     url = f"{BASE_URL}/yws/api/personal/search"
-    params = {"method": "searchArticle", "keyfrom": "web", "cstk": cstk, "word": keyword, "size": 20, "start": 0}
     headers = build_headers()
-    response = requests.get(url, headers=headers, params=params)
+    headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8"
+
+    root_dir = None
+    try:
+        root_dir = get_root_dir()
+    except SystemExit:
+        root_dir = None
+    except Exception:
+        root_dir = None
+
+    params = build_web_context_params(cstk)
+    params.update({
+        "method": "webSearch",
+        "kw": keyword,
+        "b": 0,
+        "l": 15,
+        "sortRules": "default",
+    })
+    if root_dir:
+        params["parentId"] = root_dir
+
+    response = requests.post(url, headers=headers, params=params, data={"cstk": cstk})
+    if response.status_code != 200:
+        print(f"Error in search_notes: status={response.status_code} body={response.text}", file=sys.stderr)
     response.raise_for_status()
     return response.json()
 
@@ -250,6 +297,56 @@ def process_response_content(response):
     except Exception:
         return response.text
 
+def _build_web_note_body(content):
+    import time
+
+    base_ms = int(time.time() * 1000)
+
+    def seq_token(prefix, offset):
+        return f"{prefix}-{base_ms + offset}"
+
+    raw_lines = str(content).splitlines()
+    lines = [line.rstrip("\r") for line in raw_lines if line.strip()]
+    if not lines and str(content).strip():
+        lines = [str(content).strip()]
+
+    blocks = []
+    if not lines:
+        blocks.append({
+            "3": seq_token("3060", 1),
+            "5": [{
+                "2": "2",
+                "3": seq_token("p5PQ", 2)
+            }]
+        })
+    else:
+        for idx, line in enumerate(lines):
+            blocks.append({
+                "3": seq_token("3060", idx * 2 + 1),
+                "5": [{
+                    "2": "2",
+                    "3": seq_token("p5PQ", idx * 2 + 2),
+                    "8": line
+                }]
+            })
+    return json.dumps({
+        "2": "1",
+        "3": seq_token("Ju9C", 0),
+        "4": {"fv": "0"},
+        "5": blocks,
+        "__compress__": True
+    }, ensure_ascii=False)
+
+def _looks_like_web_note_content(content):
+    if isinstance(content, str):
+        if '"__skill_parsed__": "compressed_note_v2"' in content:
+            return True
+        if '"__compress__"' in content and '"5"' in content:
+            return True
+    if isinstance(content, dict) and content.get("__skill_parsed__") == "compressed_note_v2":
+        return True
+    return False
+
 def read_note(file_id):
     cstk = get_cstk()
     url = (
@@ -321,31 +418,117 @@ def read_note(file_id):
     response.raise_for_status()
     return ""
 
-def create_note(title, content, parent_dir=None):
+def create_note(title, content, parent_dir=None, note_format="web"):
     cstk = get_cstk()
     if not parent_dir:
         parent_dir = get_root_dir()
+    headers = build_headers()
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+    time_mod = __import__("time")
+    now = int(time_mod.time())
+    file_id = "WEB" + os.urandom(16).hex().upper()
+    note_name = title.strip()
+    requested_format = note_format
+    if note_format == "web":
+        base_name = note_name
+        root, ext = os.path.splitext(base_name)
+        if ext.lower() in [".md", ".note", ".clip"]:
+            base_name = root
+        note_name = base_name + ".md"
+        note_format = "md"
+    elif note_format != "web":
+        if not os.path.splitext(note_name)[1]:
+            note_name = note_name + ".md"
+    push_url = f"{BASE_URL}/yws/api/personal/sync"
+    push_params = {"method": "push", "keyfrom": "web", "cstk": cstk}
+    last_push_resp = None
+
+    def note_exists_in_parent(expected_name):
+        try:
+            for item in list_files(parent_dir):
+                if item.get("id") == file_id:
+                    return True
+                if item.get("name") == expected_name:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def parse_push_result(response, expected_name):
+        try:
+            payload = response.json()
+        except Exception:
+            payload = {"ok": True, "fileId": file_id, "raw": response.text}
+        effected = payload.get("effected")
+        has_effect = False
+        if isinstance(effected, dict):
+            has_effect = bool(effected)
+        elif isinstance(effected, list):
+            has_effect = len(effected) > 0
+        else:
+            has_effect = effected not in (None, "", 0, False)
+        entry = payload.get("entry")
+        real_file_id = None
+        if isinstance(entry, dict):
+            real_file_id = entry.get("id") or entry.get("fileId")
+        if not real_file_id:
+            real_file_id = payload.get("fileId") or file_id
+        payload["fileId"] = real_file_id
+        payload.setdefault("name", expected_name)
+        payload.setdefault("noteFormat", note_format)
+        payload.setdefault("requestedFormat", requested_format)
+        payload.setdefault("pushAccepted", True)
+        payload.setdefault("pushHasEntry", isinstance(entry, dict) and bool(entry))
+        payload.setdefault("pushHasEffect", has_effect)
+        return payload
+
+    push_payload = {
+        "fileId": file_id,
+        "name": note_name,
+        "domain": 1,
+        "parentId": parent_dir,
+        "rootVersion": -1,
+        "sessionId": "",
+        "dir": False,
+        "createTime": now,
+        "modifyTime": now,
+        "editorVersion": 1602642730000,
+        "bodyString": content,
+        "transactionTime": now,
+        "transactionId": file_id
+    }
+    push_resp = requests.post(push_url, headers=headers, params=push_params, data=push_payload)
+    last_push_resp = push_resp
+    if push_resp.status_code == 200:
+        push_result = parse_push_result(push_resp, note_name)
+        if push_result.get("pushHasEntry") or push_result.get("pushHasEffect") or note_exists_in_parent(note_name):
+            return push_result
     url = f"{BASE_URL}/yws/api/personal/file"
     params = {"method": "create", "keyfrom": "web", "dir": parent_dir, "cstk": cstk}
-    payload = {"title": title, "content": content, "author": "ClawHub Agent"}
-    headers = build_headers()
-    headers["Content-Type"] = "application/x-www-form-urlencoded"
-    data_str = "&".join(f"{k}={requests.utils.quote(str(v))}" for k, v in payload.items())
-    response = requests.post(url, headers=headers, params=params, data=data_str)
-    response.raise_for_status()
-    return response.json()
-
-def clip_url(url_to_clip):
-    cstk = get_cstk()
-    post_url = f"{BASE_URL}/yws/api/personal/clipper/webpush"
-    params = {"method": "push", "keyfrom": "web", "cstk": cstk}
-    payload = {"url": url_to_clip}
-    headers = build_headers()
-    headers["Content-Type"] = "application/x-www-form-urlencoded"
-    data_str = "url=" + requests.utils.quote(url_to_clip)
-    response = requests.post(post_url, headers=headers, params=params, data=data_str)
-    response.raise_for_status()
-    return response.json()
+    payload_candidates = [
+        {"title": note_name, "content": content, "author": "ClawHub Agent"},
+        {"title": note_name, "content": content, "author": "ClawHub Agent", "cstk": cstk},
+        {"title": note_name, "content": content, "cstk": cstk},
+        {"title": note_name, "content": content}
+    ]
+    last_response = last_push_resp
+    for payload in payload_candidates:
+        response = requests.post(url, headers=headers, params=params, data=payload)
+        last_response = response
+        if response.status_code == 200 and note_exists_in_parent(note_name):
+            result = response.json()
+            result.setdefault("name", note_name)
+            result.setdefault("noteFormat", note_format)
+            result.setdefault("requestedFormat", requested_format)
+            return result
+    print("Error: create_note failed on both push/create endpoints.", file=sys.stderr)
+    print(f"dir={parent_dir}", file=sys.stderr)
+    if last_push_resp is not None:
+        print(f"push_status={last_push_resp.status_code} push_resp={last_push_resp.text}", file=sys.stderr)
+    if last_response is not None:
+        print(f"create_status={last_response.status_code} create_resp={last_response.text}", file=sys.stderr)
+        last_response.raise_for_status()
+    raise RuntimeError("Failed to create note: push/create request did not produce a readable or visible note")
 
 def read_all_in_dir(dir_id):
     files = list_files(dir_id)
@@ -400,9 +583,7 @@ def main():
     create_parser.add_argument("title", type=str, help="Note title")
     create_parser.add_argument("content", type=str, help="Note content")
     create_parser.add_argument("--dir", type=str, help="Parent directory ID", default=None)
-
-    clip_parser = subparsers.add_parser("clip", help="Clip a URL to Youdao Note")
-    clip_parser.add_argument("url", type=str, help="URL to clip")
+    create_parser.add_argument("--format", type=str, choices=["web", "md"], default="web", help="Note format")
 
     args = parser.parse_args()
 
@@ -423,10 +604,7 @@ def main():
             result = read_all_in_dir(args.dir_id)
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "create":
-            result = create_note(args.title, args.content, args.dir)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        elif args.command == "clip":
-            result = clip_url(args.url)
+            result = create_note(args.title, args.content, args.dir, args.format)
             print(json.dumps(result, ensure_ascii=False, indent=2))
     except requests.HTTPError as e:
         print(f"HTTP Error {e.response.status_code}: {e.response.text}", file=sys.stderr)
